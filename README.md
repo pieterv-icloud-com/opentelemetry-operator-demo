@@ -13,24 +13,83 @@ Jaeger.
 This setup uses rootful Podman on the host. Kernel symbol addresses are hidden
 from rootless containers, which breaks the eBPF profiler (see
 [opentelemetry-ebpf-profiler#2122](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/issues/2122)).
-Start the system Podman API socket before opening the Dev Container:
 
-```sh
-sudo systemctl enable --now podman.socket
-ls -l /run/podman/podman.sock
-```
+### Host setup (run on the host, not in the Dev Container)
 
-The Dev Container mounts `/run/podman/podman.sock` from the host. Because the
-socket is owned by root, the host user must be able to access it (for example,
-via the `podman` group, if your distribution sets one up). Open this
-repository
-and choose **Reopen in Container**, or **Rebuild Container** if it is already
-open. The mounted socket grants control over the host's containers.
+1. **Install rootful Podman** and make sure it runs as root through systemd.
+
+2. **Enable the system Podman API socket:**
+
+   ```sh
+   sudo systemctl enable --now podman.socket
+   ```
+
+   This creates `/run/podman/podman.sock`, which is owned by `root:root` by
+   default.
+
+3. **Create the `podman` group and add your user to it.** The Dev Container
+   mounts the socket and runs as your user, so your user must be in the group
+   that owns the socket:
+
+   ```sh
+   sudo groupadd --force podman
+   sudo usermod -aG podman "$USER"
+   ```
+
+4. **Give the socket to the `podman` group.** Add an override to the socket
+   unit:
+
+   ```sh
+   sudo systemctl edit podman.socket
+   ```
+
+   Add these lines in the editor that opens, then save and exit:
+
+   ```ini
+   [Socket]
+   SocketGroup=podman
+   SocketMode=0660
+   ```
+
+   Restart the socket and confirm the group:
+
+   ```sh
+   sudo systemctl restart podman.socket
+   ls -l /run/podman/podman.sock
+   ```
+
+   The group column should show `podman`.
+
+5. **Log out and back in.** Group membership is read at login, so the change
+   does not apply to your current session until you do this. To check it, run
+   `id -nG` and confirm `podman` is listed.
+
+6. **Check that the API responds** as your user:
+
+   ```sh
+   podman --remote --url unix:///run/podman/podman.sock info >/dev/null && echo OK
+   ```
+
+   This needs the `podman` CLI on the host. If it is missing, skip this step
+   and rely on the check in `cluster-create`.
+
+The `cluster-create` recipe needs no other host changes. It adds its own
+`iptables` rules through the socket, and those rules are not saved across
+reboots. After a reboot, run `just cluster-create` again to recreate the
+cluster and restore them.
+
+Then open this repository and choose **Reopen in Container**, or **Rebuild
+Container** if it is already open. The Dev Container mounts
+`/run/podman/podman.sock`, and the `podman` group is added to the container
+user through `--group-add=keep-groups`. The mounted socket grants control over
+the host's containers, so only give this group to users you trust with root on
+the host.
 
 `cluster-create` ensures `kernel.kptr_restrict=1` is recorded in the dev
 container's `/etc/sysctl.d/99-kptr-restrict.conf`. This does not change the host
 kernel setting; the dev container cannot apply host-level sysctls. The eBPF
-profiler Collector runs privileged so it can read kernel symbol addresses.
+profiler Collector runs privileged with the host PID namespace so it can read
+kernel symbol addresses.
 
 Project tasks are available both as `just` recipes and as VS Code tasks. Run
 them from the terminal with `just <task-name>`, or choose **Terminal > Run
@@ -46,9 +105,12 @@ Create the local cluster and bootstrap Argo CD by running `cluster-create`:
 just cluster-create
 ```
 
-The task checks the host Podman socket before deleting an existing cluster,
-then connects the dev container to the kind network and uses kind's internal API
-endpoint.
+The task checks the host Podman socket before deleting an existing cluster.
+It then runs a privileged container on the host, through the rootful Podman
+socket, to add `iptables` `FORWARD` accept rules for the kind bridge. This lets
+nodes pull images when the host's default `FORWARD` policy is `DROP`. The
+kubeconfig points at `https://host.containers.internal:6443`, the API server
+port published on the host, so the dev container can reach the cluster.
 
 Argo CD then deploys the applications defined under `environments/`. Its Git
 source tracks the current branch by default (`CLUSTER_BRANCH`), so that branch
